@@ -1,6 +1,7 @@
 // Background service worker for extension
 
 let cachedVault = null;
+let cachedMasterKey = null;
 let cachedToken = null;
 let cachedEmail = null;
 
@@ -16,7 +17,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
 
     case 'login':
-      handleLogin(message.token, message.email)
+      handleLogin(message.token, message.email, message.masterKey)
         .then(sendResponse)
         .catch(err => sendResponse({ error: err.message }));
       return true;
@@ -27,7 +28,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       break;
 
     case 'is-unlocked':
-      sendResponse({ unlocked: cachedToken !== null, email: cachedEmail });
+      sendResponse({ unlocked: cachedMasterKey !== null, email: cachedEmail });
       break;
 
     default:
@@ -38,10 +39,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 /**
  * Handle login - store credentials and fetch vault
  */
-async function handleLogin(token, email) {
+async function handleLogin(token, email, masterKeyArray) {
   try {
     cachedToken = token;
     cachedEmail = email;
+    cachedMasterKey = new Uint8Array(masterKeyArray);
 
     // Fetch vault entries from server
     const response = await fetch(`${API_BASE}/vault`, {
@@ -59,6 +61,7 @@ async function handleLogin(token, email) {
 
     return { success: true };
   } catch (error) {
+    cachedMasterKey = null;
     cachedToken = null;
     cachedEmail = null;
     cachedVault = null;
@@ -70,6 +73,12 @@ async function handleLogin(token, email) {
  * Lock vault - clear cached data
  */
 function handleLockVault() {
+  if (cachedMasterKey) {
+    for (let i = 0; i < cachedMasterKey.length; i++) {
+      cachedMasterKey[i] = 0;
+    }
+    cachedMasterKey = null;
+  }
   cachedVault = null;
   cachedToken = null;
   cachedEmail = null;
@@ -79,31 +88,85 @@ function handleLockVault() {
  * Get credentials for a specific URL
  */
 async function handleGetCredentials(url) {
-  if (!cachedVault) {
-    throw new Error('Extension is locked. Please login via the popup.');
+  if (!cachedMasterKey || !cachedVault) {
+    throw new Error('Vault is locked. Please login through the extension popup.');
   }
 
-  return new Promise((resolve, reject) => {
-    chrome.runtime.sendNativeMessage('com.bastion.native', {
-      type: 'get-credentials',
-      url: url,
-      entries: cachedVault
-    }, (response) => {
-      if (chrome.runtime.lastError) {
-         console.error('Native messaging error:', chrome.runtime.lastError.message);
-         reject(new Error('Cannot communicate with Bastion Desktop App. Please ensure it is running to decrypt credentials.'));
-         return;
+  try {
+    // Import crypto utilities
+    const { decrypt, bytesToString } = await import('./crypto-lib.js');
+
+    // Find matching entries
+    const matches = [];
+
+    for (const entry of cachedVault) {
+      try {
+        // Decrypt entry key
+        const entryKey = decrypt(
+          entry.encrypted_entry_key,
+          entry.encrypted_entry_key_nonce,
+          cachedMasterKey
+        );
+
+        // Decrypt URL if present
+        let entryUrl = '';
+        if (entry.encrypted_url && entry.encrypted_url_nonce) {
+          const urlBytes = decrypt(
+            entry.encrypted_url,
+            entry.encrypted_url_nonce,
+            entryKey
+          );
+          entryUrl = bytesToString(urlBytes);
+        }
+
+        // Check if URL matches
+        if (entryUrl && urlMatches(url, entryUrl)) {
+          // Decrypt data
+          const dataBytes = decrypt(
+            entry.encrypted_data,
+            entry.encrypted_data_nonce,
+            entryKey
+          );
+          const data = JSON.parse(bytesToString(dataBytes));
+
+          matches.push({
+            id: entry.id,
+            url: entryUrl,
+            username: data.username,
+            password: data.password,
+          });
+        }
+
+        // Clear entry key from memory
+        for (let i = 0; i < entryKey.length; i++) {
+          entryKey[i] = 0;
+        }
+      } catch (err) {
+        console.error('Failed to decrypt entry:', err);
       }
-      
-      if (response && response.type === 'credentials-response') {
-        resolve({ credentials: response.credentials });
-      } else if (response && response.error) {
-        reject(new Error(`Decryption failed: ${response.error}`));
-      } else {
-        reject(new Error('Unknown response from Desktop App'));
-      }
-    });
-  });
+    }
+
+    return { credentials: matches };
+  } catch (error) {
+    throw error;
+  }
+}
+
+/**
+ * Check if two URLs match (same domain)
+ */
+function urlMatches(currentUrl, savedUrl) {
+  try {
+    const current = new URL(currentUrl);
+    const saved = new URL(savedUrl);
+
+    // Match if hostnames are the same or saved is a subdomain
+    return current.hostname === saved.hostname ||
+           current.hostname.endsWith('.' + saved.hostname) ||
+           saved.hostname.endsWith('.' + current.hostname);
+  } catch (err) {
+    return false;
+  }
 }
 
 // Auto-lock vault after 15 minutes of inactivity
@@ -119,7 +182,7 @@ function resetLockTimer() {
 }
 
 chrome.runtime.onMessage.addListener(() => {
-  if (cachedToken) {
+  if (cachedMasterKey) {
     resetLockTimer();
   }
 });

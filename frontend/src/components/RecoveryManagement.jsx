@@ -15,7 +15,6 @@ import {
     generateKeyPair,
     encrypt,
     decrypt,
-    decryptKey,
     encryptForPublicKey,
     decryptWithPrivateKey,
     toBase64,
@@ -194,7 +193,7 @@ function RecoveryManagement({ token, masterKey, user }) {
             const keypairData = await getRecoveryKeypair(token);
 
             // Decrypt our private key with our master key
-            const privateKey = decryptKey(
+            const privateKey = decrypt(
                 keypairData.encryptedPrivateKey,
                 keypairData.encryptedPrivateKeyNonce,
                 masterKey
